@@ -1,0 +1,24 @@
+{
+  "name": "tiny-diff",
+  "version": "0.1.0",
+  "description": "Zero-dependency patch, diff, and three-way merge library for Python",
+  "readme": "README.md",
+  "license": "MIT",
+  "keywords": ["diff", "patch", "merge", "unified-diff", "conflict-resolution"],
+  "authors": [{"name": "Hussain Alsaibai", "email": "hussain.alsaibai@gmail.com"}],
+  "repository": {"type": "git", "url": "https://github.com/hussain-alsaibai/tiny-diff"},
+  "classifiers": [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.8",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: Version Control"
+  ],
+  "requiresPython": ">=3.8"
+}
