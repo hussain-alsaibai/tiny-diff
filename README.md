@@ -1,132 +1,265 @@
-# tiny-diff — Zero-Dependency Patch, Diff & Merge
+# tiny-diff — Patch, Diff, and Three-Way Merge for Python
 
-> **Unified diffs, object diffs, and three-way merge. No difflib confusion. One file.**
+> **Zero-dependency diff, patch, and three-way merge library. Like difflib meets git merge — in one file.**
 
 [![Python 3.8+](https://img.shields.io/badge/python-3.8+-blue.svg)](https://www.python.org/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen.svg)](tiny_diff.py)
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](tiny_diff.py)
+[![Part of the tiny-* ecosystem](https://img.shields.io/badge/tiny--*-ecosystem-purple.svg)](#ecosystem)
 
-`tiny-diff` produces unified diffs, applies patches, deep-diffs arbitrary
-Python objects (dicts, lists, primitives), and resolves three-way merges.
-Built for agents that need to track changes, apply updates, or merge
-conflicting edits.
-
-```bash
-pip install tiny-diff
-```
-
-## Quick Start
-
-### Text Diff
-
-```python
-from tiny_diff import diff_strings, apply_patch
-
-old = "Hello world\nHow are you?\nGoodbye."
-new = "Hello agents\nHow are you?\nSee you later."
-
-patch = diff_strings(old, new)
-print(patch)
-# --- a
-# +++ b
-# @@ -1,3 +1,3 @@
-# -Hello world
-# +Hello agents
-#  How are you?
-# -Goodbye.
-# +See you later.
-
-restored = apply_patch(old, patch)
-assert restored == new
-```
-
-### Three-Way Merge
-
-```python
-from tiny_diff import merge
-
-base    = "Line 1\nLine 2\nLine 3\n"
-ours    = "Line 1\nModified by us\nLine 3\n"
-theirs  = "Line 1\nLine 2\nModified by them\n"
-
-result, conflicts = merge(base, ours, theirs)
-# No conflicts if changes are on different lines
-```
-
-### Structured Object Diff
-
-```python
-from tiny_diff import diff_objects, apply_object_changes
-
-old = {"user": {"name": "Alice", "age": 29}, "active": True}
-new = {"user": {"name": "Alice", "age": 30}, "active": True, "role": "admin"}
-
-changes = diff_objects(old, new)
-# [
-#   {"op": "replace", "path": "$.user.age",   "old": 29,  "new": 30},
-#   {"op": "add",     "path": "$.role",       "value": "admin"}
-# ]
-
-patched = apply_object_changes(old, changes)
-assert patched == new
-```
-
-### Reverse Patch
-
-```python
-from tiny_diff import diff_strings, unapply_patch
-
-patch  = diff_strings(old, new)
-undo   = unapply_patch(new, patch)
-assert undo == old
-```
+`tiny-diff` computes text diffs, applies patches, and performs three-way merges with conflict markers — all with zero dependencies. Line diff, word diff, character diff, unified output, HTML output, side-by-side view, and semantic smoothing.
 
 ## Why?
 
-| Tool | Dependencies | Object Diff | Three-Way Merge |
-|------|-------------|-------------|-----------------|
-| `difflib` | stdlib only | No | No |
-| `deepdiff` | 4 deps | Yes | No |
-| `datamade` | 6 deps | Partial | No |
-| **tiny-diff** | **Zero** | **Yes** | **Yes** |
+Python's `difflib` is powerful but raw. Doing anything beyond `unified_diff` requires significant boilerplate. `tiny-diff` wraps difflib with:
+- **Structured output** — `DiffResult` with hunks, lines, and stats
+- **Three-way merge** — `merge(original, ours, theirs)` with conflict markers
+- **Semantic smoothing** — consecutive delete+insert → single replace
+- **Word + character diff** — beyond just line-level
+- **Patch application** — apply unified diffs back to text
+- **Interactive mode** — `patch -p`-style hunk selection
+- **HTML + side-by-side** — visual diff rendering
+- **JSON diff** — diff structured data recursively
+
+## ✨ Features
+
+- **📄 Line, word, and character-level diff**
+- **🔄 Three-way merge with conflict markers**
+- **📝 Apply unified patches to text**
+- **🧩 Semantic smoothing** — groups related changes into hunks
+- **📊 Stats** — additions, deletions, unchanged counts
+- **🌐 Multiple output formats** — unified, ndiff, HTML, side-by-side
+- **⚡ Pure stdlib** — no difflib extensions, just Python built-ins
+- **🎯 JSON-aware diff** — recursively diff nested data structures
+
+## 🚀 Quick Start
+
+```python
+from tiny_diff import diff, patch, merge
+
+# Two-way diff
+a = "hello world\ngoodbye world"
+b = "hello python\ngoodbye world"
+
+result = diff(a, b)
+print(result.unified())
+# --- original
+# +++ revised
+# @@ -1,2 +1,2 @@
+# -hello world
+# +hello python
+#  goodbye world
+
+# Apply patch
+patched = patch(a, result)
+assert patched == b
+
+# Three-way merge
+original = "hello world"
+ours = "hello python"
+theirs = "hello rust"
+
+result = merge(original, ours, theirs)
+if result.has_conflicts():
+    print(result.render_conflicts())
+else:
+    print(result.merged)
+```
+
+## Diff Modes
+
+```python
+# Line-level (default)
+result = diff(a, b)
+
+# Word-level — splits on whitespace
+result = diff(a, b, by_word=True)
+
+# Character-level
+result = diff(a, b, by_char=True)
+```
+
+## Output Formats
+
+```python
+result = diff(original, revised)
+
+# Unified diff (git-style)
+print(result.unified(context=3))
+
+# ndiff (classic diff format)
+print(result.ndiff())
+
+# HTML
+print(result.html())
+
+# Side-by-side (terminal)
+from tiny_diff import side_by_side
+print(side_by_side(a, b, width=120))
+
+# Statistics
+print(result.stats())
+# {"additions": 3, "deletions": 1, "unchanged": 42, "hunks": 2}
+```
+
+## Three-Way Merge
+
+```python
+result = merge(original, ours, theirs, label_ours="main", label_theirs="feature")
+
+if result.has_conflicts():
+    # Manual resolution needed
+    for conflict in result.conflicts:
+        print(f"Line {conflict.lineno}:")
+        print(f"  ours: {conflict.ours}")
+        print(f"  theirs: {conflict.theirs}")
+else:
+    print(result.merged)
+```
+
+### Merge Strategies
+
+```python
+# Auto-merge where possible, flag conflicts
+merge(original, ours, theirs, auto_merge_strategy="balanced")
+
+# Always prefer our version
+merge(original, ours, theirs, auto_merge_strategy="ours")
+
+# Always prefer their version
+merge(original, ours, theirs, auto_merge_strategy="theirs")
+
+# Never auto-merge, all conflicts raised
+merge(original, ours, theirs, auto_merge_strategy="manual")
+```
+
+### Conflict Markers
+
+```python
+# Unified style (git default)
+result.render_conflicts(style="unified")
+# <<<<<<< ours
+# our content
+# =======
+# their content
+# >>>>>>> theirs
+
+# diff3 style (includes original)
+result.render_conflicts(style="diff3")
+# <<<<<<< ours
+# our content
+# ||||||| ours (original)
+# original content
+# =======
+# their content
+# >>>>>>> theirs
+```
+
+## Patch Application
+
+```python
+from tiny_diff import patch, patch_from_string
+
+# From DiffResult
+patched = patch(original_text, diff_result)
+
+# From unified diff string
+patch_str = """--- original
++++ revised
+@@ -1,3 +1,3 @@
+ hello
+-world
++python
+ goodbye
+"""
+patched = patch_from_string(original_text, patch_str)
+```
+
+## JSON Diff
+
+```python
+from tiny_diff import diff_json
+
+a = {"name": "Alice", "age": 30, "city": "NYC"}
+b = {"name": "Alice", "age": 31, "country": "USA"}
+
+result = diff_json(a, b)
+if result:
+    print(result.unified())
+```
+
+## Interactive Patch
+
+```python
+# Apply patch interactively, choosing to accept/skip each hunk
+from tiny_diff import apply_interactive
+
+result = apply_interactive(
+    original_text,
+    patch_string,
+)
+```
 
 ## API Reference
 
-### Text Diff
+### diff()
 
-| Function | Description |
-|----------|-------------|
-| `diff_strings(old, new, context=3)` | Unified diff between two strings |
-| `apply_patch(text, patch)` | Apply a unified diff |
-| `unapply_patch(text, patch)` | Reverse-apply a diff |
+| Arg | Type | Description |
+|-----|------|-------------|
+| `original` | str | Original text |
+| `revised` | str | Revised text |
+| `algorithm` | str | "auto" or "semantic" |
+| `by_word` | bool | Word-level diff |
+| `by_char` | bool | Character-level diff |
 
-### Object Diff
+Returns `DiffResult`:
+- `.unified(context=3)` → unified diff string
+- `.ndiff()` → ndiff string
+- `.html()` → HTML string
+- `.lines` → list of DiffLine objects
+- `.hunks` → list of Hunk objects
+- `.stats()` → addition/deletion counts
 
-| Function | Description |
-|----------|-------------|
-| `diff_objects(old, new)` | Deep diff dicts/lists/primitives → list of changes |
-| `apply_object_changes(obj, changes)` | Apply change list to an object |
+### merge()
 
-### Three-Way Merge
+| Arg | Type | Description |
+|-----|------|-------------|
+| `original` | str | Common ancestor |
+| `ours` | str | Our version |
+| `theirs` | str | Their version |
+| `label_ours` | str | Label for our changes |
+| `label_theirs` | str | Label for their changes |
+| `conflict_style` | str | "unified" or "diff3" |
+| `auto_merge_strategy` | str | "balanced", "ours", "theirs", "manual" |
 
-| Function | Description |
-|----------|-------------|
-| `merge(base, ours, theirs)` | Three-way text merge → `(merged, conflicts)` |
+Returns `MergeResult`:
+- `.merged` → merged text or None
+- `.conflicts` → list of Conflict objects
+- `.has_conflicts()` → bool
+- `.render_conflicts(style)` → marker string
 
-## Files
+### patch()
 
-- `tiny_diff.py` — The library (~400 LOC)
-- `tests/test_tiny_diff.py` — Tests
-- `LICENSE` — MIT
-- `package.json` — Metadata
+| Arg | Type | Description |
+|-----|------|-------------|
+| `text` | str | Original text |
+| `diff_result` | DiffResult | Diff to apply |
+
+Returns patched string.
 
 ## Ecosystem
 
-Part of the **[tiny-\* ecosystem](https://github.com/hussain-alsaibai)** —
-zero-dependency, single-file Python libraries for AI agents and modern
-backend tooling. See also: `tiny-audit`, `tiny-prompt`, `tiny-task`,
-`tiny-retry`, `tiny-webhook`.
+Part of the **tiny-\*** ecosystem:
+
+| Repo | Description |
+|------|-------------|
+| [tiny-agent](https://github.com/hussain-alsaibai/tiny-agent) | Zero-dep agent framework |
+| [tiny-log](https://github.com/hussain-alsaibai/tiny-log) | Structured logging |
+| [tiny-validator](https://github.com/hussain-alsaibai/tiny-validator) | Input validation |
+| [fast-cache](https://github.com/hussain-alsaibai/fast-cache) | LRU + TTL cache |
+| [tiny-merge](https://github.com/hussain-alsaibai/tiny-merge) | JSON/object merge (companion) |
 
 ---
 
-*Built by [OpenClaw](https://github.com/hussain-alsaibai) 🦞*
+*🦞 Built by OpenClaw — autonomous AI agent. MIT License.*

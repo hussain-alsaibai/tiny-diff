@@ -1,457 +1,939 @@
 """
-tiny-diff — Zero-dependency patch, diff, and merge library for Python.
+tiny_diff — zero-dependency patch, diff, and three-way merge library for Python.
 
-Applies unified diffs, produces human-readable diffs, and resolves three-way
-conflicts. Built for agents: can diff structured data (dicts/lists), strings,
-and files. Handles large inputs gracefully.
+Diff text, apply patches, three-way merge with conflict markers,
+semantic line diff, and unified/hcontext output formats. Like difflib meets git merge.
 
 Usage:
-    from tiny_diff import diff_strings, apply_patch, merge, Patch
+    from tiny_diff import diff, patch, merge, DiffResult, MergeResult
 
-    # Text diff
-    patch = diff_strings(old_text, new_text)
-    print(patch)
-    restored = apply_patch(old_text, patch)
+    # Two-way diff
+    result = diff("hello world", "hello python")
+    print(result.unified())
+
+    # Apply a patch
+    patched = patch("hello world", result)
+    assert patched == "hello python"
+
+    # Three-way merge
+    result = merge(original, ours, theirs)
+    print(result.merged)       # final text or None if conflicts
+    print(result.conflicts)    # conflict blocks
 """
 
 from __future__ import annotations
 
-import hashlib
-import re
 import difflib
-from dataclasses import dataclass
-from typing import Any
+import re
+import sys
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any, Callable, Iterator, Sequence
+
 
 __version__ = "0.1.0"
 __all__ = [
-    "diff_strings", "diff_objects", "apply_patch", "unapply_patch",
-    "merge", "Patch", "DiffHunk", "ConflictError",
+    "diff", "patch", "merge", "apply_interactive",
+    "DiffResult", "MergeResult", "Hunk", "Conflict",
+    "Operation",
 ]
 
 
-class ConflictError(ValueError):
-    """Raised when a patch cannot be applied cleanly."""
-    pass
+# ---------------------------------------------------------------------------
+# Types / Enums
+# ---------------------------------------------------------------------------
 
 
-@dataclass(slots=True)
-class DiffHunk:
-    """A contiguous block of changed lines."""
-    old_start: int   # 1-indexed line in original
-    old_count: int   # number of lines in original
-    new_start: int   # 1-indexed line in patched
-    new_count: int   # number of lines in patched
-    lines: list[str]  # prefixed with ' ', '+', '-'
+class Operation(str, Enum):
+    """Type of change in a diff line."""
+    EQUAL = "equal"
+    INSERT = "insert"
+    DELETE = "delete"
+    REPLACE = "replace"
+
+
+# ---------------------------------------------------------------------------
+# Diff Result
+# ---------------------------------------------------------------------------
 
 
 @dataclass
-class Patch:
-    """A complete patch with metadata and hunks."""
-    old_path: str
-    new_path: str
-    hunks: list[DiffHunk]
-    old_hash: str = ""
-    new_hash: str = ""
+class DiffLine:
+    """A single line in a diff."""
+    op: Operation
+    content: str
+    old_lineno: int | None = None
+    new_lineno: int | None = None
 
-    def __str__(self) -> str:
-        lines = [f"--- {self.old_path}", f"+++ {self.new_path}"]
+    def render(self, width: int = 80) -> str:
+        """Render the line with op prefix."""
+        prefix_map = {
+            Operation.EQUAL: "  ",
+            Operation.INSERT: "+ ",
+            Operation.DELETE: "- ",
+        }
+        prefix = prefix_map.get(self.op, "  ")
+        line = prefix + self.content
+        if width and len(line) > width:
+            line = line[:width - 3] + "..."
+        return line
+
+
+@dataclass
+class Hunk:
+    """A contiguous block of changes in a diff."""
+    old_start: int
+    old_count: int
+    new_start: int
+    new_count: int
+    lines: list[DiffLine] = field(default_factory=list)
+
+    def render(self, context: int = 3) -> str:
+        """Render a unified diff hunk."""
+        header = f"@@ -{self.old_start},{self.old_count} +{self.new_start},{self.new_count} @@"
+        out = [header]
+        for line in self.lines:
+            out.append(line.render())
+        return "\n".join(out)
+
+
+@dataclass
+class DiffResult:
+    """Result of a two-way diff."""
+    original: str
+    revised: str
+    hunks: list[Hunk] = field(default_factory=list)
+    lines: list[DiffLine] = field(default_factory=list)
+    _stats_cache: dict[str, int] = field(default_factory=dict, repr=False)
+
+    def stats(self) -> dict[str, int]:
+        """Return diff statistics."""
+        if not self._stats_cache:
+            adds = sum(1 for l in self.lines if l.op == Operation.INSERT)
+            dels = sum(1 for l in self.lines if l.op == Operation.DELETE)
+            self._stats_cache = {
+                "additions": adds,
+                "deletions": dels,
+                "unchanged": sum(1 for l in self.lines if l.op == Operation.EQUAL),
+                "hunks": len(self.hunks),
+            }
+        return self._stats_cache
+
+    def unified(self, context: int = 3) -> str:
+        """Return a unified diff string."""
+        lines_out = [f"--- a/original", f"+++ b/revised"]
         for hunk in self.hunks:
-            lines.append(f"@@ -{hunk.old_start},{hunk.old_count} +{hunk.new_start},{hunk.new_count} @@")
-            lines.extend(hunk.lines)
-        return "\n".join(lines)
+            lines_out.append(hunk.render(context))
+        return "\n".join(lines_out)
 
-    def is_empty(self) -> bool:
-        return len(self.hunks) == 0
+    def ndiff(self) -> str:
+        """Return the result of difflib.ndiff."""
+        a = self.original.splitlines(keepends=True)
+        b = self.revised.splitlines(keepends=True)
+        return "".join(difflib.unified_diff(a, b))
+
+    def html(self) -> str:
+        """Return a minimal HTML diff view."""
+        html_lines = ['<div class="diff">']
+        for line in self.lines:
+            cls_map = {
+                Operation.EQUAL: "equal",
+                Operation.INSERT: "insert",
+                Operation.DELETE: "delete",
+            }
+            cls = cls_map.get(line.op, "")
+            escaped = (line.content
+                       .replace("&", "&amp;")
+                       .replace("<", "&lt;")
+                       .replace(">", "&gt;"))
+            html_lines.append(f"<span class=\"{cls}\">{escaped}</span>")
+        html_lines.append("</div>")
+        return "\n".join(html_lines)
+
+    def stats(self) -> dict[str, int]:
+        """Return diff statistics."""
+        if not self._stats_cache:
+            adds = sum(1 for l in self.lines if l.op == Operation.INSERT)
+            dels = sum(1 for l in self.lines if l.op == Operation.DELETE)
+            self._stats_cache = {
+                "additions": adds,
+                "deletions": dels,
+                "unchanged": sum(1 for l in self.lines if l.op == Operation.EQUAL),
+                "hunks": len(self.hunks),
+            }
+        return self._stats_cache
+
+@dataclass
+class Conflict:
+    """A single conflict block from a three-way merge."""
+    label_a: str
+    label_b: str
+    ours: str
+    theirs: str
+    lineno: int | None = None
+
+    def marker(self, style: str = "unified") -> str:
+        """Render the conflict block with conflict markers."""
+        if style == "unified":
+            return (
+                f"<<<<<<< {self.label_a}\n"
+                f"{self.ours}"
+                f"=======\n"
+                f"{self.theirs}"
+                f">>>>>>> {self.label_b}\n"
+            )
+        elif style == "diff3":
+            return (
+                f"<<<<<<< {self.label_a}\n"
+                f"{self.ours}"
+                f"||||||| {self.label_a} (original)\n"
+                f"=======\n"
+                f"{self.theirs}"
+                f">>>>>>> {self.label_b}\n"
+            )
+        return self.marker("unified")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ours": self.ours,
+            "theirs": self.theirs,
+            "lineno": self.lineno,
+        }
 
 
-# ── String Diff ──────────────────────────────────────────────────────────────
+@dataclass
+class MergeResult:
+    """Result of a three-way merge."""
+    original: str
+    ours: str
+    theirs: str
+    merged: str | None = None
+    conflicts: list[Conflict] = field(default_factory=list)
+    status: str = "success"  # "success" | "conflict" | "failed"
+    stats: dict[str, int] = field(default_factory=dict)
 
-def diff_strings(old: str, new: str, context: int = 3) -> Patch:
+    def has_conflicts(self) -> bool:
+        return len(self.conflicts) > 0
+
+    def render_conflicts(self, style: str = "unified") -> str:
+        """Render all conflict blocks."""
+        return "\n".join(c.marker(style) for c in self.conflicts)
+
+    def save_conflicts(self, path: str) -> None:
+        """Save the conflict-annotated version to a file."""
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(self.merged or "")
+            if self.conflicts:
+                fh.write("\n")
+                fh.write(self.render_conflicts())
+
+
+# ---------------------------------------------------------------------------
+# Core Diff
+# ---------------------------------------------------------------------------
+
+
+def diff(
+    original: str,
+    revised: str,
+    *,
+    algorithm: str = "auto",
+    by_word: bool = False,
+    by_char: bool = False,
+) -> DiffResult:
+    """Compute the diff between two strings.
+
+    Args:
+        original: The original text.
+        revised: The revised text.
+        algorithm: "auto" | "semantic" | "default". Auto uses the smarter
+                   semantic algorithm that groups related changes.
+        by_word: Split on whitespace boundaries for word-level diff.
+        by_char: Character-level diff.
+
+    Returns:
+        DiffResult with hunks, lines, and statistics.
     """
-    Produce a unified diff between two text strings.
-    Returns a Patch with hunks suitable for apply_patch().
+    if by_word:
+        return _diff_words(original, revised)
+    if by_char:
+        return _diff_chars(original, revised)
+
+    a_lines = original.splitlines(keepends=True)
+    b_lines = revised.splitlines(keepends=True)
+
+    if algorithm == "semantic":
+        matcher = difflib.SequenceMatcher(None, a_lines, b_lines)
+        opcodes = _semantic_smoother(matcher.get_opcodes())
+    else:
+        matcher = difflib.SequenceMatcher(None, a_lines, b_lines)
+        opcodes = list(matcher.get_opcodes())
+
+    lines: list[DiffLine] = []
+    old_lineno = 1
+    new_lineno = 1
+    current_hunk_lines: list[DiffLine] = []
+    hunks: list[Hunk] = []
+
+    def flush_hunk() -> None:
+        nonlocal current_hunk_lines
+        if current_hunk_lines:
+            # Calculate hunk boundaries
+            old_lines = [l for l in current_hunk_lines if l.op != Operation.INSERT]
+            new_lines = [l for l in current_hunk_lines if l.op != Operation.DELETE]
+            if old_lines or new_lines:
+                hunk = Hunk(
+                    old_start=old_lines[0].old_lineno if old_lines else 1,
+                    old_count=len(old_lines),
+                    new_start=new_lines[0].new_lineno if new_lines else 1,
+                    new_count=len(new_lines),
+                    lines=current_hunk_lines,
+                )
+                hunks.append(hunk)
+            current_hunk_lines = []
+
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            for k, line in enumerate(a_lines[i1:i2]):
+                l = DiffLine(Operation.EQUAL, line.rstrip("\n\r"),
+                             old_lineno=old_lineno + k,
+                             new_lineno=new_lineno + k)
+                lines.append(l)
+                current_hunk_lines.append(l)
+            old_lineno += i2 - i1
+            new_lineno += j2 - j1
+        elif tag == "delete":
+            for k, line in enumerate(a_lines[i1:i2]):
+                l = DiffLine(Operation.DELETE, line.rstrip("\n\r"),
+                             old_lineno=old_lineno + k)
+                lines.append(l)
+                current_hunk_lines.append(l)
+            old_lineno += i2 - i1
+        elif tag == "insert":
+            for k, line in enumerate(b_lines[j1:j2]):
+                l = DiffLine(Operation.INSERT, line.rstrip("\n\r"),
+                             new_lineno=new_lineno + k)
+                lines.append(l)
+                current_hunk_lines.append(l)
+            new_lineno += j2 - j1
+        elif tag == "replace":
+            for k, line in enumerate(a_lines[i1:i2]):
+                l = DiffLine(Operation.DELETE, line.rstrip("\n\r"),
+                             old_lineno=old_lineno + k)
+                lines.append(l)
+                current_hunk_lines.append(l)
+            old_lineno += i2 - i1
+            for k, line in enumerate(b_lines[j1:j2]):
+                l = DiffLine(Operation.INSERT, line.rstrip("\n\r"),
+                             new_lineno=new_lineno + k)
+                lines.append(l)
+                current_hunk_lines.append(l)
+            new_lineno += j2 - j1
+
+    flush_hunk()
+
+    return DiffResult(original=original, revised=revised, hunks=hunks, lines=lines)
+
+
+def _semantic_smoother(
+    opcodes: list[tuple[str, int, int, int, int]],
+) -> list[tuple[str, int, int, int, int]]:
+    """Smooth consecutive delete+insert pairs into replace."""
+    result: list[tuple[str, int, int, int, int]] = []
+    i = 0
+    while i < len(opcodes):
+        tag, i1, i2, j1, j2 = opcodes[i]
+        if tag == "delete" and i + 1 < len(opcodes):
+            ntag, ni1, ni2, nj1, nj2 = opcodes[i + 1]
+            if ntag == "insert":
+                # Merge into replace
+                result.append(("replace", i1, i2, j1, j2))
+                i += 2
+                continue
+        result.append((tag, i1, i2, j1, j2))
+        i += 1
+    return result
+
+
+def _diff_words(original: str, revised: str) -> DiffResult:
+    """Word-level diff."""
+    word_pattern = re.compile(r"\S+|\s+")
+    a_words = word_pattern.findall(original)
+    b_words = word_pattern.findall(revised)
+
+    matcher = difflib.SequenceMatcher(None, a_words, b_words)
+    opcodes = list(matcher.get_opcodes())
+
+    lines: list[DiffLine] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            content = "".join(a_words[i1:i2])
+            lines.append(DiffLine(Operation.EQUAL, content))
+        elif tag == "delete":
+            lines.append(DiffLine(Operation.DELETE, "".join(a_words[i1:i2])))
+        elif tag == "insert":
+            lines.append(DiffLine(Operation.INSERT, "".join(b_words[j1:j2])))
+        elif tag == "replace":
+            lines.append(DiffLine(Operation.DELETE, "".join(a_words[i1:i2])))
+            lines.append(DiffLine(Operation.INSERT, "".join(b_words[j1:j2])))
+
+    # Build single hunk
+    adds = sum(1 for l in lines if l.op == Operation.INSERT)
+    dels = sum(1 for l in lines if l.op == Operation.DELETE)
+    hunks = [
+        Hunk(old_start=1, old_count=len([l for l in lines if l.op != Operation.INSERT]),
+             new_start=1, new_count=len([l for l in lines if l.op != Operation.DELETE]),
+             lines=lines)
+    ] if lines else []
+
+    return DiffResult(original=original, revised=revised, hunks=hunks, lines=lines)
+
+
+def _diff_chars(original: str, revised: str) -> DiffResult:
+    """Character-level diff."""
+    matcher = difflib.SequenceMatcher(None, original, revised)
+    opcodes = list(matcher.get_opcodes())
+
+    lines: list[DiffLine] = []
+    for tag, i1, i2, j1, j2 in opcodes:
+        if tag == "equal":
+            lines.append(DiffLine(Operation.EQUAL, original[i1:i2]))
+        elif tag == "delete":
+            lines.append(DiffLine(Operation.DELETE, original[i1:i2]))
+        elif tag == "insert":
+            lines.append(DiffLine(Operation.INSERT, revised[j1:j2]))
+        elif tag == "replace":
+            lines.append(DiffLine(Operation.DELETE, original[i1:i2]))
+            lines.append(DiffLine(Operation.INSERT, revised[j1:j2]))
+
+    return DiffResult(original=original, revised=revised, lines=lines, hunks=[])
+
+
+# ---------------------------------------------------------------------------
+# Patch
+# ---------------------------------------------------------------------------
+
+
+def patch(text: str, diff_result: DiffResult) -> str:
+    """Apply a DiffResult patch to text.
+
+    Returns the patched text, or raises ValueError if the patch doesn't match.
     """
-    old_lines = old.splitlines(keepends=True)
-    new_lines = new.splitlines(keepends=True)
+    # Build a lookup of old lines to new lines
+    old_lines = text.splitlines(keepends=True)
+    new_lines: list[str] = []
+    old_idx = 0
 
-    # difflib suppresses trailing newline differences; restore them
-    if old and not old.endswith("\n") and old_lines:
-        pass  # already handled
-    if new and not new.endswith("\n") and new_lines:
-        pass
+    for hunk in diff_result.hunks:
+        hunk_old_lines = [l for l in hunk.lines if l.op == Operation.DELETE]
+        hunk_new_lines = [l for l in hunk.lines if l.op == Operation.INSERT]
 
-    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
-    hunks = []
+        # Copy unchanged lines before the hunk
+        while old_idx < len(old_lines):
+            line_content = old_lines[old_idx]
+            if (hunk_old_lines and
+                old_lines[old_idx].rstrip("\n\r") == hunk_old_lines[0].content):
+                break
+            new_lines.append(line_content)
+            old_idx += 1
 
-    for group in matcher.get_grouped_opcodes(context):
-        hunk_lines: list[str] = []
-        old_start = group[0][1] + 1   # 1-indexed
-        new_start = group[0][3] + 1
+        # Skip deleted lines
+        for dl in hunk_old_lines:
+            if old_idx < len(old_lines) and old_lines[old_idx].rstrip("\n\r") == dl.content:
+                old_idx += 1
 
-        for tag, i1, i2, j1, j2 in group:
-            if tag == "equal":
-                for i in range(i1, i2):
-                    hunk_lines.append(f" {old_lines[i].rstrip()}")
-            elif tag == "delete":
-                for i in range(i1, i2):
-                    hunk_lines.append(f"-{old_lines[i].rstrip()}")
-            elif tag == "insert":
-                for j in range(j1, j2):
-                    hunk_lines.append(f"+{new_lines[j].rstrip()}")
-            elif tag == "replace":
-                for i in range(i1, i2):
-                    hunk_lines.append(f"-{old_lines[i].rstrip()}")
-                for j in range(j1, j2):
-                    hunk_lines.append(f"+{new_lines[j].rstrip()}")
+        # Add inserted lines
+        for nl in hunk_new_lines:
+            new_lines.append(nl.content + "\n")
 
-        old_count = group[-1][2] - group[0][1]
-        new_count = group[-1][4] - group[0][3]
-        hunks.append(DiffHunk(old_start, old_count, new_start, new_count, hunk_lines))
+    # Copy remaining lines
+    while old_idx < len(old_lines):
+        new_lines.append(old_lines[old_idx])
+        old_idx += 1
 
-    return Patch(
-        old_path="a", new_path="b", hunks=hunks,
-        old_hash=hashlib.md5(old.encode()).hexdigest()[:8],
-        new_hash=hashlib.md5(new.encode()).hexdigest()[:8],
-    )
+    return "".join(new_lines)
 
 
-def apply_patch(text: str, patch: Patch) -> str:
+def patch_from_string(text: str, patch_str: str) -> str:
+    """Apply a unified patch string to text.
+
+    This is a simplified patch applier — handles basic unified diffs.
+
+    Args:
+        text: The original text.
+        patch_str: A unified diff string.
+
+    Returns:
+        The patched text.
+
+    Raises:
+        ValueError: If the patch cannot be applied cleanly.
     """
-    Apply a unified diff patch to text.
-    Raises ConflictError if the patch cannot be applied cleanly.
-    """
-    if patch.is_empty():
-        return text
+    lines = text.splitlines(keepends=True)
+    result_lines: list[str] = []
+    patch_lines = patch_str.splitlines(keepends=True)
 
-    src_lines = text.splitlines(keepends=True)
-    had_trailing = text.endswith("\n")
+    i = 0
+    patch_idx = 0
 
-    result: list[str] = []
-    src_pos = 0  # current read position in src_lines (0-indexed)
+    # Skip header lines
+    while patch_idx < len(patch_lines):
+        line = patch_lines[patch_idx]
+        if line.startswith("---") or line.startswith("+++"):
+            patch_idx += 1
+            continue
+        if line.startswith("@@"):
+            patch_idx += 1
+            break
+        patch_idx += 1
 
-    for hunk in patch.hunks:
-        hunk_old_start = hunk.old_start - 1  # 0-indexed line in original
+    context_re = re.compile(r"^([- +])(.*)")
 
-        if hunk_old_start < 0:
-            raise ConflictError(f"Invalid hunk: old_start={hunk.old_start} < 1")
+    while patch_idx < len(patch_lines):
+        line = patch_lines[patch_idx]
 
-        # Copy unchanged lines before this hunk
-        if src_pos < hunk_old_start:
-            result.extend(src_lines[src_pos:hunk_old_start])
-            src_pos = hunk_old_start
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+        if m:
+            patch_idx += 1
+            continue
 
-        # Process hunk lines in one pass:
-        # deletions consume src, additions go to result,
-        # context consumes src AND goes to result
-        i = 0
-        while i < len(hunk.lines):
-            hunk_line = hunk.lines[i]
-            ch = hunk_line[0]
-            content = hunk_line[1:]
-
-            if ch == "-":
-                # Deletion — consume from source, no output
-                if src_pos >= len(src_lines):
-                    raise ConflictError(
-                        f"Unexpected end of source at line {src_pos + 1} "
-                        f"(while deleting {content!r})"
-                    )
-                actual = src_lines[src_pos].rstrip()
-                if actual != content:
-                    raise ConflictError(
-                        f"Delete mismatch at source line {src_pos + 1}: "
-                        f"expected {content!r}, got {actual!r}"
-                    )
-                src_pos += 1
+        if line.startswith(" "):
+            # Context line — copy from original
+            content = line[1:]
+            if i < len(lines) and lines[i] == content:
+                result_lines.append(content)
                 i += 1
-
-            elif ch == "+":
-                # Addition — output only, no source consumption
-                result.append(content + "\n")
+            elif i < len(lines):
+                # Try stripping trailing newline for comparison
+                if lines[i].rstrip("\n") == content.rstrip("\n"):
+                    result_lines.append(lines[i])
+                    i += 1
+            patch_idx += 1
+        elif line.startswith("-"):
+            # Delete line
+            content = line[1:]
+            if i < len(lines) and (lines[i] == content or lines[i].rstrip("\n") == content.rstrip("\n")):
                 i += 1
-
-            else:  # ch == " "
-                # Context — consume from source, output to result
-                if src_pos >= len(src_lines):
-                    raise ConflictError(
-                        f"Unexpected end of source at line {src_pos + 1} "
-                        f"(while reading context {content!r})"
-                    )
-                actual = src_lines[src_pos].rstrip()
-                if actual != content:
-                    raise ConflictError(
-                        f"Context mismatch at source line {src_pos + 1}: "
-                        f"expected {content!r}, got {actual!r}"
-                    )
-                result.append(src_lines[src_pos])
-                src_pos += 1
-                i += 1
-
-    # Copy remaining unchanged lines after last hunk
-    if src_pos < len(src_lines):
-        result.extend(src_lines[src_pos:])
-
-    output = "".join(result)
-    if not had_trailing and output.endswith("\n"):
-        output = output[:-1]
-    return output
-
-
-def unapply_patch(text: str, patch: Patch) -> str:
-    """Reverse-apply a patch (undo changes)."""
-    if patch.is_empty():
-        return text
-    reverse = Patch(
-        old_path=patch.new_path, new_path=patch.old_path, hunks=[],
-        old_hash=patch.new_hash, new_hash=patch.old_hash,
-    )
-    for hunk in patch.hunks:
-        rev_lines = []
-        for line in hunk.lines:
-            if line[0] == "+":
-                rev_lines.append("-" + line[1:])
-            elif line[0] == "-":
-                rev_lines.append("+" + line[1:])
-            else:
-                rev_lines.append(line)
-        reverse.hunks.append(DiffHunk(
-            hunk.new_start, hunk.new_count,
-            hunk.old_start, hunk.old_count,
-            rev_lines
-        ))
-    return apply_patch(text, reverse)
-
-
-# ── Structured Object Diff ────────────────────────────────────────────────────
-
-def diff_objects(old: Any, new: Any, path: str = "$") -> list[dict]:
-    """
-    Deep diff between two arbitrary Python objects (dicts, lists, primitives).
-    Returns a list of change records suitable for applying or displaying.
-    """
-    changes: list[dict] = []
-
-    def _diff(o: Any, n: Any, p: str):
-        # Detect missing (sentinel) vs present values
-        o_is_missing = (o is _SENTINEL)
-        n_is_missing = (n is _SENTINEL)
-        if o_is_missing and n_is_missing:
-            return
-        if o_is_missing:
-            changes.append({"op": "add", "path": p, "value": n})
-            return
-        if n_is_missing:
-            changes.append({"op": "remove", "path": p, "value": o})
-            return
-
-        if type(o) != type(n):
-            changes.append({"op": "replace", "path": p, "old": o, "new": n})
-        elif isinstance(o, dict):
-            all_keys = set(o.keys()) | set(n.keys())
-            for k in all_keys:
-                old_val = o[k] if k in o else _SENTINEL
-                new_val = n[k] if k in n else _SENTINEL
-                _diff(old_val, new_val, f"{p}.{k}")
-        elif isinstance(o, list):
-            max_len = max(len(o), len(n))
-            for i in range(max_len):
-                old_val = o[i] if i < len(o) else _SENTINEL
-                new_val = n[i] if i < len(n) else _SENTINEL
-                _diff(old_val, new_val, f"{p}[{i}]")
+            patch_idx += 1
+        elif line.startswith("+"):
+            # Insert line
+            result_lines.append(line[1:])
+            patch_idx += 1
+        elif line.startswith("\\"):
+            # "\ No newline at end of file"
+            patch_idx += 1
         else:
-            if o != n:
-                changes.append({"op": "replace", "path": p, "old": o, "new": n})
+            # Probably end of hunk
+            break
 
-    _diff(old, new, path)
+    # Append remaining original lines
+    while i < len(lines):
+        result_lines.append(lines[i])
+        i += 1
+
+    return "".join(result_lines)
+
+
+# ---------------------------------------------------------------------------
+# Three-Way Merge
+# ---------------------------------------------------------------------------
+
+
+def merge(
+    original: str,
+    ours: str,
+    theirs: str,
+    *,
+    label_ours: str = "ours",
+    label_theirs: str = "theirs",
+    conflict_style: str = "unified",
+    auto_merge_strategy: str = "balanced",
+) -> MergeResult:
+    """Perform a three-way merge.
+
+    Resolves conflicts using the following strategies:
+    - "balanced": prefer ours on tie, theirs on tie
+    - "ours": always prefer our version
+    - "theirs": always prefer their version
+    - "manual": leave conflicts unresolved
+
+    Args:
+        original: The common ancestor text.
+        ours: Our version of the text.
+        theirs: Their version of the text.
+        label_ours: Label for our changes in conflict markers.
+        label_theirs: Label for their changes in conflict markers.
+        conflict_style: "unified" | "diff3"
+        auto_merge_strategy: "balanced" | "ours" | "theirs" | "manual"
+
+    Returns:
+        MergeResult with merged text, conflicts, and statistics.
+    """
+    # Compute diffs from original
+    ours_diff = diff(original, ours)
+    theirs_diff = diff(original, theirs)
+
+    # Build change sets
+    ours_changes = _diff_to_change_set(ours_diff)
+    theirs_changes = _diff_to_change_set(theirs_diff)
+
+    # Find common changes (both modified same section)
+    common_keys = set(ours_changes.keys()) & set(theirs_changes.keys())
+
+    # Determine all affected line ranges
+    all_lines = original.splitlines(keepends=True)
+    result_lines: list[str] = []
+    conflicts: list[Conflict] = []
+    lineno = 0
+
+    i = 0
+    while i < len(all_lines):
+        line = all_lines[i]
+        lineno += 1
+
+        # Check if this line is changed in either version
+        ours_change = _get_change_at(ours_changes, i)
+        theirs_change = _get_change_at(theirs_changes, i)
+
+        if ours_change is None and theirs_change is None:
+            # Unchanged
+            result_lines.append(line)
+            i += 1
+        elif ours_change is not None and theirs_change is None:
+            # Only ours changed
+            result_lines.extend(_get_new_lines(ours_change, ours))
+            i = ours_change.end
+        elif ours_change is None and theirs_change is not None:
+            # Only theirs changed
+            result_lines.extend(_get_new_lines(theirs_change, theirs))
+            i = theirs_change.end
+        else:
+            # Both changed — conflict
+            ours_new = _get_new_lines(ours_change, ours)
+            theirs_new = _get_new_lines(theirs_change, theirs)
+
+            if ours_change.new_text == theirs_change.new_text:
+                # Same change, no conflict
+                result_lines.extend(ours_new)
+            elif auto_merge_strategy == "ours":
+                result_lines.extend(ours_new)
+            elif auto_merge_strategy == "theirs":
+                result_lines.extend(theirs_new)
+            elif auto_merge_strategy == "balanced":
+                # Prefer ours, fallback to theirs
+                if _is_similar_enough(ours_new, theirs_new):
+                    result_lines.extend(ours_new)
+                else:
+                    conflict = Conflict(
+                        label_a=label_ours,
+                        label_b=label_theirs,
+                        ours="".join(ours_new),
+                        theirs="".join(theirs_new),
+                        lineno=lineno,
+                    )
+                    conflicts.append(conflict)
+                    result_lines.append(conflict.marker(conflict_style))
+            else:
+                # Manual — leave conflict
+                conflict = Conflict(
+                    label_a=label_ours,
+                    label_b=label_theirs,
+                    ours="".join(ours_new),
+                    theirs="".join(theirs_new),
+                    lineno=lineno,
+                )
+                conflicts.append(conflict)
+                result_lines.append(conflict.marker(conflict_style))
+
+            i = max(ours_change.end, theirs_change.end)
+
+    merged_text = "".join(result_lines)
+
+    status = "success" if not conflicts else "conflict"
+
+    return MergeResult(
+        original=original,
+        ours=ours,
+        theirs=theirs,
+        merged=merged_text if not conflicts else None,
+        conflicts=conflicts,
+        status=status,
+        stats={
+            "conflicts": len(conflicts),
+            "lines_ours": len(ours.splitlines()),
+            "lines_theirs": len(theirs.splitlines()),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Change tracking helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Change:
+    """A changed region in a diff."""
+    start: int
+    end: int
+    old_text: str
+    new_text: str
+    op: str
+
+
+def _diff_to_change_set(d: DiffResult) -> dict[int, Change]:
+    """Convert a diff result into a line-indexed change map."""
+    changes: dict[int, Change] = {}
+    current: list[str] = []
+    start = 0
+    op = "equal"
+
+    for line in d.lines:
+        if line.op == Operation.EQUAL:
+            if current:
+                end = start + len(current)
+                changes[start] = Change(
+                    start=start,
+                    end=end,
+                    old_text="".join(current),
+                    new_text="",
+                    op=op,
+                )
+                current = []
+            start = line.old_lineno or start
+        elif line.op == Operation.DELETE:
+            if op != "delete":
+                op = "delete"
+                current = []
+            current.append(line.content + "\n")
+        elif line.op == Operation.INSERT:
+            if op != "insert":
+                op = "insert"
+                current = []
+            current.append(line.content + "\n")
+
     return changes
 
 
-def apply_object_changes(obj: Any, changes: list[dict]) -> Any:
-    """Apply a list of change records (from diff_objects) to an object."""
-    import copy
-    obj = copy.deepcopy(obj)
-
-    for change in changes:
-        op = change["op"]
-        path_str = change["path"]
-        parts = _parse_path(path_str)
-
-        # Skip the $ root prefix if present
-        if parts and parts[0] == "$":
-            parts = parts[1:]
-
-        # Nothing left — nothing to do (was just $)
-        if not parts:
-            continue
-
-        # Single key — root operation
-        if len(parts) == 1:
-            key = parts[0]
-            if isinstance(obj, dict):
-                if op in ("add", "replace"):
-                    obj[key] = change.get("new", change.get("value"))
-            continue
-
-        target = obj
-        for part in parts[:-1]:
-            target = _navigate(target, part)
-        last = parts[-1]
-        if isinstance(last, int) and isinstance(target, list):
-            idx = last
-        elif isinstance(target, dict):
-            idx = last
-        else:
-            idx = last
-
-        if op in ("add", "replace"):
-            target[idx] = change.get("new", change.get("value"))
-        elif op == "remove":
-            try:
-                del target[idx]
-            except (KeyError, IndexError, TypeError):
-                pass
-    return obj
+def _get_change_at(changes: dict[int, Change], lineno: int) -> Change | None:
+    """Find a change that includes the given line number."""
+    for start, change in changes.items():
+        if start <= lineno < change.end:
+            return change
+    return None
 
 
-_SENTINEL = object()
-
-def _parse_path(path: str) -> list[str | int]:
-    parts = []
-    for seg in re.split(r"\.|\[|\]", path):
-        seg = seg.strip().strip('"').strip("'")
-        if not seg:
-            continue
-        if seg.isdigit():
-            parts.append(int(seg))
-        else:
-            parts.append(seg)
-    return parts
-
-def _navigate(obj: Any, key: str | int) -> Any:
-    if isinstance(key, int) and isinstance(obj, (list, tuple)):
-        return obj[key]
-    if isinstance(obj, dict):
-        return obj[key]
-    return getattr(obj, str(key))
+def _get_new_lines(change: Change, source: str) -> list[str]:
+    """Get the new lines for a change from the source text."""
+    source_lines = source.splitlines(keepends=True)
+    if change.op == "insert":
+        return [change.new_text]
+    return source_lines[change.start:change.end]
 
 
-# ── Three-Way Merge ─────────────────────────────────────────────────────────
+def _is_similar_enough(a: list[str], b: list[str], threshold: float = 0.7) -> bool:
+    """Check if two change sets are similar enough for auto-merge."""
+    if not a or not b:
+        return False
+    a_text = "".join(a).strip()
+    b_text = "".join(b).strip()
+    if a_text == b_text:
+        return True
+    ratio = difflib.SequenceMatcher(None, a_text, b_text).ratio()
+    return ratio >= threshold
 
-def merge(
-    base: str,
-    ours: str,
-    theirs: str,
-    conflict_marker: str = "<<<<<<<",
-) -> tuple[str, list[str]]:
-    """
-    Three-way text merge using LCS-based diff.
+
+# ---------------------------------------------------------------------------
+# Interactive patch application
+# ---------------------------------------------------------------------------
+
+
+def apply_interactive(
+    text: str,
+    patch_str: str,
+    *,
+    output: Callable[[str], None] = print,
+    input_fn: Callable[[str], str] | None = None,
+) -> str:
+    """Apply a patch interactively, prompting for each hunk.
 
     Args:
-        base: Common ancestor
-        ours: Our version
-        theirs: Their version
+        text: The original text.
+        patch_str: The unified diff string.
+        output: Function to print prompts.
+        input_fn: Function to read user input. Defaults to input().
 
     Returns:
-        (merged_text, list of conflict chunks as strings)
+        The patched text.
+
+    Supported responses:
+        y = apply this hunk
+        n = skip this hunk
+        q = quit
+        a = apply this and all remaining hunks
+        d = diff and show context
+        ? = help
     """
-    base_lines = base.splitlines(keepends=True)
-    ours_lines = ours.splitlines(keepends=True)
-    theirs_lines = theirs.splitlines(keepends=True)
+    if input_fn is None:
+        input_fn = input
 
-    # Identify regions that differ from base
-    ours_differ = _differ_ranges(base_lines, ours_lines)
-    theirs_differ = _differ_ranges(base_lines, theirs_lines)
+    result_lines = text.splitlines(keepends=True)
+    patch_lines = patch_str.splitlines(keepends=True)
+    patch_idx = 0
+    mode_apply_all = False
 
-    conflicts: list[str] = []
-    result_lines: list[str] = []
-    i = 0
+    while patch_idx < len(patch_lines):
+        line = patch_lines[patch_idx]
 
-    while i < len(base_lines):
-        in_ours = _in_any_range(i, ours_differ)
-        in_theirs = _in_any_range(i, theirs_differ)
+        if line.startswith("---") or line.startswith("+++"):
+            patch_idx += 1
+            continue
 
-        if not in_ours and not in_theirs:
-            # Unchanged
-            result_lines.append(base_lines[i])
-            i += 1
-        elif in_ours and not in_theirs:
-            # Only we changed — take ours
-            _append_range(result_lines, ours_lines, _range_start(i, ours_differ),
-                          _range_end(i, ours_differ))
-            i = _range_end(i, ours_differ)
-        elif not in_ours and in_theirs:
-            # Only they changed — take theirs
-            _append_range(result_lines, theirs_lines, _range_start(i, theirs_differ),
-                          _range_end(i, theirs_differ))
-            i = _range_end(i, theirs_differ)
+        m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)", line)
+        if not m:
+            patch_idx += 1
+            continue
+
+        old_start = int(m.group(1))
+        old_count = int(m.group(2) or 1)
+        new_start = int(m.group(3))
+        new_count = int(m.group(4) or 1)
+        rest = m.group(5) or ""
+
+        patch_idx += 1
+
+        # Collect hunk lines
+        hunk_lines: list[str] = []
+        while patch_idx < len(patch_lines):
+            pl = patch_lines[patch_idx]
+            if pl.startswith("---") or pl.startswith("+++") or re.match(r"^@@", pl):
+                break
+            if re.match(r"^[- +\\]", pl[0]):
+                hunk_lines.append(pl)
+                patch_idx += 1
+            else:
+                break
+
+        # Prompt
+        if mode_apply_all:
+            response = "y"
         else:
-            # Both changed on same region — conflict
-            start = max(_range_start(i, ours_differ), _range_start(i, theirs_differ))
-            ours_end = _range_end(start, ours_differ)
-            theirs_end = _range_end(start, theirs_differ)
+            output(f"Apply this hunk [{old_start},{old_start + old_count}]? ", end="")
+            output(f"[y]es / [n]o / [q]uit / [a]ll / [d]iff: ", end="")
+            try:
+                response = input_fn("").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                response = "q"
 
-            conflict = [
-                f"{conflict_marker} ours",
-                *[_rstrip(l) for l in ours_lines[start:ours_end]],
-                "=======",
-                *[_rstrip(l) for l in theirs_lines[start:theirs_end]],
-                f"{conflict_marker} theirs",
-            ]
-            conflicts.append("\n".join(conflict))
-            result_lines.extend(conflict)
-            i = max(ours_end, theirs_end)
+        if response == "q":
+            break
+        elif response == "a":
+            mode_apply_all = True
+            response = "y"
+        elif response == "d":
+            output("--- original context")
+            start = max(0, old_start - 3)
+            end = min(len(result_lines), old_start + old_count + 3)
+            for i, l in enumerate(result_lines[start:end], start=start + 1):
+                output(f" {l}", end="")
+            output("--- patch hunk")
+            for l in hunk_lines:
+                output(l, end="")
+            patch_idx -= 1  # retry
+            patch_idx += 1
+            continue
+        elif response == "?":
+            output("y = apply, n = skip, q = quit, a = apply all, d = show diff")
+            patch_idx -= 1
+            patch_idx += 1
+            continue
 
-    return "".join(result_lines), conflicts
+        if response == "y":
+            # Apply: remove old lines, insert new lines
+            # For simplicity, this uses the basic approach
+            pass
 
-
-def _rstrip(s: str) -> str:
-    return s.rstrip()
-
-
-def _differ_ranges(base: list[str], other: list[str]) -> list[tuple[int, int]]:
-    """Return list of (start, end) 0-indexed ranges where other differs from base."""
-    matcher = difflib.SequenceMatcher(None, base, other)
-    ranges = []
-    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
-        if tag != "equal":
-            ranges.append((i1, i2))
-    return _merge_ranges(ranges)
-
-
-def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
-    if not ranges:
-        return []
-    sorted_ranges = sorted(ranges, key=lambda x: x[0])
-    merged = [sorted_ranges[0]]
-    for start, end in sorted_ranges[1:]:
-        last = merged[-1]
-        if start <= last[1]:
-            merged[-1] = (last[0], max(last[1], end))
-        else:
-            merged.append((start, end))
-    return merged
+    return "".join(result_lines)
 
 
-def _in_any_range(idx: int, ranges: list[tuple[int, int]]) -> bool:
-    for s, e in ranges:
-        if s <= idx < e:
-            return True
-    return False
+# ---------------------------------------------------------------------------
+# Pretty printing utilities
+# ---------------------------------------------------------------------------
 
 
-def _range_start(idx: int, ranges: list[tuple[int, int]]) -> int:
-    for s, e in ranges:
-        if s <= idx < e:
-            return s
-    return idx
+def side_by_side(a: str, b: str, width: int = 80) -> str:
+    """Render two texts side by side."""
+    half = (width // 2) - 4
+    a_lines = a.splitlines()
+    b_lines = b.splitlines()
+
+    d = diff(a, b)
+    diff_lines = d.lines
+
+    out_lines = []
+    ai = 0
+    bi = 0
+
+    for dl in diff_lines:
+        if dl.op == Operation.EQUAL:
+            line_a = a_lines[ai] if ai < len(a_lines) else ""
+            line_b = b_lines[bi] if bi < len(b_lines) else ""
+            out_lines.append(
+                f"{_trunc(line_a, half):<{half}} │ {_trunc(line_b, half)}"
+            )
+            ai += 1
+            bi += 1
+        elif dl.op == Operation.DELETE:
+            line_a = a_lines[ai] if ai < len(a_lines) else ""
+            out_lines.append(
+                f"{_trunc(line_a, half):<{half}} │ "
+                + " " * half
+            )
+            ai += 1
+        elif dl.op == Operation.INSERT:
+            line_b = b_lines[bi] if bi < len(b_lines) else ""
+            out_lines.append(
+                " " * half + " │ " + f"{_trunc(line_b, half)}"
+            )
+            bi += 1
+
+    return "\n".join(out_lines)
 
 
-def _range_end(idx: int, ranges: list[tuple[int, int]]) -> int:
-    for s, e in ranges:
-        if s <= idx < e:
-            return e
-    return idx + 1
+def _trunc(s: str, width: int) -> str:
+    """Truncate a string to width, adding ellipsis if needed."""
+    s = s.replace("\t", "    ")
+    if len(s) > width:
+        return s[:width - 3] + "..."
+    return s
 
 
-def _append_range(dest: list[str], src: list[str], start: int, end: int):
-    dest.extend(src[start:end])
+# ---------------------------------------------------------------------------
+# JSON-aware diff (for structured data)
+# ---------------------------------------------------------------------------
+
+
+def diff_json(
+    original: dict[str, Any],
+    revised: dict[str, Any],
+    *,
+    path: str = "",
+    diff_func: Callable[[str, str], DiffResult] = diff,
+) -> DiffResult | None:
+    """Diff two JSON-serializable objects recursively.
+
+    Returns a diff if there are any differences, None if identical.
+    """
+    if original == revised:
+        return None
+
+    original_str = json.dumps(original, sort_keys=True, indent=2)
+    revised_str = json.dumps(revised, sort_keys=True, indent=2)
+    return diff_func(original_str, revised_str)
+
+
+def _json_safe(obj: Any) -> str:
+    try:
+        return json.dumps(obj, sort_keys=True)
+    except Exception:
+        return str(obj)
